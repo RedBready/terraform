@@ -1,0 +1,99 @@
+#!/bin/bash
+# Provisioning script: configures SSH based on mode (ssh or tcp).
+# No set -e — each step handles its own errors so a single failure
+# doesn't silently abort the entire script.
+
+exec >> /var/log/user_data.log 2>&1
+echo "=== user_data.sh started at $(date) ==="
+echo "[INFO] Mode: ${mode}"
+
+%{ if mode == "ssh" ~}
+# ─── Create the 'ssh' user with the generated password ──────────────
+if id ssh &>/dev/null; then
+  echo "[INFO] User 'ssh' already exists, updating password."
+else
+  # If a group named 'ssh' already exists, use it instead of creating a new one
+  if getent group ssh &>/dev/null; then
+    useradd -m -s /bin/bash -g ssh ssh
+  else
+    useradd -m -s /bin/bash ssh
+  fi
+fi
+echo "ssh:${ssh_password}" | chpasswd
+echo "[INFO] User 'ssh' configured with password."
+
+# Ensure user has NO sudo privileges
+echo "ssh ALL=(ALL) !ALL" > /etc/sudoers.d/deny-ssh-user
+chmod 440 /etc/sudoers.d/deny-ssh-user
+
+# ─── Configure SSHD (password auth, custom port) ────────────────────
+
+# Remove ALL config drop-ins (cloud-init, cloudimg-settings, etc.)
+rm -f /etc/ssh/sshd_config.d/*.conf
+echo "[INFO] Cleared all sshd_config.d drop-ins."
+
+# Write our config as the sole drop-in file
+cat > /etc/ssh/sshd_config.d/01-custom.conf <<SSHEOF
+PasswordAuthentication yes
+KbdInteractiveAuthentication yes
+AuthenticationMethods any
+Port ${ssh_port}
+SSHEOF
+echo "[INFO] Wrote /etc/ssh/sshd_config.d/01-custom.conf"
+
+# Also patch the main sshd_config as a belt-and-suspenders fallback
+sed -i 's/^#*PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+sed -i 's/^#*KbdInteractiveAuthentication .*/KbdInteractiveAuthentication yes/' /etc/ssh/sshd_config
+sed -i '/^#*Port /d' /etc/ssh/sshd_config
+echo "Port ${ssh_port}" >> /etc/ssh/sshd_config
+echo "[INFO] Patched main sshd_config."
+%{ endif ~}
+
+%{ if mode == "tcp" ~}
+# ─── Configure SSHD (key-only auth, port 22) ────────────────────────
+
+# Remove ALL config drop-ins (cloud-init, cloudimg-settings, etc.)
+rm -f /etc/ssh/sshd_config.d/*.conf
+echo "[INFO] Cleared all sshd_config.d drop-ins."
+
+# Write key-only config as the sole drop-in file
+cat > /etc/ssh/sshd_config.d/01-custom.conf <<SSHEOF
+PasswordAuthentication no
+AuthenticationMethods publickey
+Port 22
+SSHEOF
+echo "[INFO] Wrote /etc/ssh/sshd_config.d/01-custom.conf (key-only)"
+
+# Also patch the main sshd_config as a belt-and-suspenders fallback
+sed -i 's/^#*PasswordAuthentication .*/PasswordAuthentication no/' /etc/ssh/sshd_config
+sed -i '/^#*Port /d' /etc/ssh/sshd_config
+echo "Port 22" >> /etc/ssh/sshd_config
+echo "[INFO] Patched main sshd_config (key-only)."
+%{ endif ~}
+
+# ─── Handle systemd socket activation (Ubuntu 23.10+) ───────────────
+# ssh.socket hardcodes port 22 at the systemd level and overrides sshd_config.
+if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+  echo "[INFO] Disabling ssh.socket (socket activation overrides Port directive)."
+  systemctl disable --now ssh.socket
+  systemctl enable ssh.service
+fi
+
+# ─── Validate config and restart ─────────────────────────────────────
+echo "[INFO] Validating sshd config..."
+if sshd -t 2>&1; then
+  echo "[INFO] Config valid."
+else
+  echo "[WARN] sshd -t reported issues, attempting restart anyway."
+fi
+
+# Ubuntu names the service 'ssh', not 'sshd'. Try both.
+if systemctl restart ssh 2>/dev/null; then
+  echo "[INFO] SSH service restarted successfully (ssh.service)."
+elif systemctl restart sshd 2>/dev/null; then
+  echo "[INFO] SSH service restarted successfully (sshd.service)."
+else
+  echo "[ERROR] Failed to restart SSH service!"
+fi
+
+echo "=== user_data.sh completed at $(date) ==="

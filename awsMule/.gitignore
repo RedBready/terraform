@@ -1,0 +1,13 @@
+# Terraform state — contains passwords, IPs, instance IDs
+terraform.tfstate
+terraform.tfstate.backup
+terraform.tfstate.d/
+
+# Terraform internals
+.terraform/
+
+# Instance tracker — contains IPs and instance IDs
+.instances
+
+# OS junk
+.DS_Store
